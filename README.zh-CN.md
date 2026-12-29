@@ -156,6 +156,16 @@ dimensions:
 
 [配置示例（RECIPES.md）](./RECIPES.md) 收录了 Go、TypeScript、Python、Rust、Swift、常用 linter、各类报告格式与自定义命令的配置模板，开箱即用。
 
+### 编辑器补全
+
+配置已发布 [JSON Schema](./schema/pawl.schema.json)。`pawl init` 生成的配置首行会写入指向它的指令；已有配置同样可以加上这一行，写 `pawl.yaml` 时即可获得键名补全、枚举取值校验与悬停说明：
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/tiangong-dev/pawl/main/schema/pawl.schema.json
+```
+
+schema 只在编辑时提供提示；配置是否可用，仍以 `pawl validate` 的判定为准。
+
 ### Gate 模式
 
 总数（scalar total）默认始终参与比对；`gate` 字段可在此基础上启用更精确的约束策略：
@@ -165,6 +175,7 @@ dimensions:
 | `total`（默认） | 覆盖率、打包体积、问题总数 | 仅比对整体单一数值 |
 | `per-file-count` | lint 问题、类型抑制、TODO 标记 | 精确到单文件计数：修好文件 A 绝不能抵消文件 B 新增的问题 |
 | `per-key-value` | 分包/模块覆盖率、各 chunk 体积 | 分别保护基线中已存在的每一个 key，防止局部恶化 |
+| `per-key-value-strict` | 路径作为身份，重命名或复制也会失败 | 每个新 key 都会失败，不受总数和容差影响 |
 
 **指标好坏方向：**
 - `lower-is-better`：用于技术债计数、缺陷标记与产物体积（越小越好）；
@@ -176,7 +187,7 @@ dimensions:
 
 | 内置适配器 | 数据来源 | 常用 Gate |
 |---|---|---|
-| `file-length`、`file-bytes` | 仓库源码文件 | `total` + `per-key-value` |
+| `file-length`、`file-bytes` | 仓库源码文件 | `total` + `per-key-value`（新路径也必须失败时用 strict） |
 | `pattern-count` | 正则文本匹配 | `per-file-count` |
 | `eslint`、`oxlint` | linter 原生 JSON 输出 | `per-file-count` |
 | `jscpd`、`swift-complexity` | 专用工具导出的 JSON | `total` / `per-file-count` |
@@ -186,7 +197,41 @@ dimensions:
 | `junit` | 测试用例数（通过、失败、跳过或总计） | `total` |
 | `coverage` | lcov 或 cobertura 覆盖率报告 | `total` |
 
-多个维度可声明共用同一个命名 `analyzer`，避免重复执行开销巨大的扫描。各项适配器的完整配置项与输出规范详见 [引擎契约（spec）](./spec/README.md)。
+### 让多个维度共用同一次扫描
+
+两个维度如果各自写着同一条耗时命令，这条命令就会跑两遍。把这次扫描声明为一个命名 `analyzer`，再用 `source:` 让多个维度引用它：pawl 每次调用只采集并解码一次，各维度再各自套用自己的 `rules` / `levels` 选择器：
+
+```yaml
+analyzers:
+  - id: "frontend-eslint"
+    builtin: "eslint"             # 可选值：eslint、oxlint、sarif、lines
+    verify:                       # 可选，但建议配置
+      - "npx eslint --print-config src/probe.ts"
+    options:
+      command: "npx eslint src --format json --no-inline-config"
+      min_files: 1
+
+dimensions:
+  - id: "cognitive-complexity"
+    title: "认知复杂度"
+    direction: "lower-is-better"
+    gate: "per-file-count"
+    source: "frontend-eslint"     # 此处不再写 command
+    options:
+      rules: ["sonarjs/cognitive-complexity"]
+
+  - id: "type-escapes"
+    title: "显式 any"
+    direction: "lower-is-better"
+    gate: "per-file-count"
+    source: "frontend-eslint"
+    options:
+      rules: ["@typescript-eslint/no-explicit-any"]
+```
+
+两个维度读的是同一次扫描结果。若不用 analyzer，而是把同一条 ESLint 命令分别写在两个 `command:` 维度上，它就会各执行一次：pawl 不会因为两个匿名维度的命令行字符串恰好相同就做去重，因为超时、文件集合、退出码策略与解码方式都属于来源身份的一部分。
+
+可共享的只有上述四种 analyzer（`eslint`、`oxlint`、`sarif`、`lines`），自定义 `command` 维度不能作为共享来源。想让别的工具也能被多个维度共用，就让它产出 pawl 能按维度切分的输出：用 `sarif` analyzer 接 SARIF 报告，或用 `lines` analyzer 接每行一条问题的输出，并通过正则里的 `rule` / `level` 命名分组做选择。各项适配器的完整配置项与输出规范详见 [引擎契约（spec）](./spec/README.md)。
 
 ### 自定义命令与声明式 `extract`
 
@@ -223,9 +268,10 @@ dimensions:
 
 | 命令 | 用途 |
 |---|---|
-| `pawl init` | 初始化起步配置文件 `pawl.yaml`（不会覆盖已有文件） |
+| `pawl init` | 初始化起步配置文件 `pawl.yaml`（不会覆盖已有文件）；根据标记文件识别项目类型，预填 `include` 与顶层共享 `exclude` |
+| `pawl validate` | 只校验 `pawl.yaml` 能否加载，不执行任何测量、不读写快照 |
 | `pawl record` | 重新测量各项指标并固化写入快照基线 |
-| `pawl check` | 对比当前测量值与基线快照；CLI 默认执行该命令 |
+| `pawl check` | 对比当前测量值与基线快照；可用 `--base <ref>` 指定 Git 中的快照 |
 | `pawl measure` | 仅输出当前测量结果，不读取基线、不进行裁决 |
 | `pawl guard <ref>` | 比对当前快照与 `<ref>` 处的历史快照，防止基线被意外或恶意降低 |
 | `pawl trend [<id>]` | 遍历 Git 历史中的快照提交，查看指标演进趋势 |
@@ -265,6 +311,18 @@ pawl check --since origin/main
 
 对于支持行级定位的 `per-file-count` 维度，门禁仅比对改动行引入的问题；而覆盖率总数等无法可靠归属到具体某行的全局指标，依然会执行全量比对并在输出中明确注明。工作区内未暂存和未跟踪的改动也会一并纳入检查。
 
+### 使用可信分支的快照比较
+
+在 PR 中，可以把当前测量值与目标分支上的快照比较：
+
+```bash
+pawl check --base origin/main
+```
+
+该命令从 Git 读取基线快照，不读取工作区快照，因此修改或删除工作区快照不会降低比较基线。Git ref 无效、目标提交没有快照、快照损坏或测量定义不兼容时，命令以退出码 2 结束。`--base` 不能与 `--since` 同时使用。`Pawl-Accept` 和 `Pawl-Redefine` trailer 都不会豁免这次比较；接受退化或更改测量定义后，需要先经评审并记录到可信基线分支。
+
+此模式仍依赖所选 Git ref、Pawl 程序、当前配置和测量命令、CI 流程，以及调用方提供的 `--current` 文件。它不能防护对这些输入的任意恶意修改。
+
 ### 显式接受技术债（特批劣化）
 
 `pawl record` 默认拒绝将变差的数值写入快照。若因业务紧急确需接受一次退化，先预览影响，再显式确认：
@@ -274,7 +332,7 @@ pawl record --dry-run --accept-worse
 pawl record --accept-worse
 ```
 
-执行后，pawl 会在终端输出类似 `Pawl-Accept: <id> <value>` 的 Git commit trailer。在后续的代码评审中，`pawl guard` 会校验这一声明，借此区分“经过 PR 评审特批的技术债”与“未授权的私自篡改”。
+执行后，pawl 会在终端输出类似 `Pawl-Accept: <id> <value>` 的 Git commit trailer。在后续的代码评审中，`pawl guard` 会校验这一声明，借此区分“经过 PR 评审特批的技术债”与“未授权的私自篡改”，其中也包括总数没变但某个文件计数上升的 `per-file-count` 退化。若确实要改动某个指标的测量定义，请在提交信息里补一行 `Pawl-Redefine: <id>`，否则 guard 会拒绝该指标。
 
 ### 复用单次测量结果
 
@@ -319,7 +377,7 @@ jobs:
       # 提前运行生成覆盖率或测试报告的命令
       - run: npm test -- --coverage
 
-      - uses: tiangong-dev/pawl@v0.8.2
+      - uses: tiangong-dev/pawl@v0.10.0
         with:
           command: check
           args: --since origin/${{ github.base_ref || 'main' }}
@@ -361,7 +419,7 @@ quality:
 Jenkins、CircleCI、Buildkite、Azure Pipelines、Woodpecker 等系统，只要能执行二进制即可直接使用，无需安装专属插件：
 
 ```bash
-npx -y @pawl-tools/cli@0.8.2 check
+npx -y @pawl-tools/cli@0.10.0 check
 ```
 
 整个过程不依赖服务端组件。

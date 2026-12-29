@@ -1,11 +1,8 @@
 package pawl
 
 import (
-	"bytes"
 	"fmt"
 	"io"
-	"os"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -22,9 +19,11 @@ var Version = "dev"
 // verdict (and must never read as a pass).
 func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	command := ""
-	configPath := "pawl.yaml"
+	configPath := defaultConfigName
+	configExplicit := false
 	format, formatProvided := "text", false
 	since := ""
+	baseRef := ""
 	limit := 20
 	limitSet := false
 	only := ""
@@ -47,6 +46,7 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			i++
 			configPath = args[i]
+			configExplicit = true
 		case args[i] == "--limit":
 			if i+1 >= len(args) {
 				fmt.Fprintf(stderr, "--limit requires a non-negative integer\n")
@@ -108,6 +108,13 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			i++
 			since = args[i]
+		case args[i] == "--base":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprintln(stderr, "--base requires a git ref")
+				return 2
+			}
+			i++
+			baseRef = args[i]
 		case args[i] == "--version":
 			versionRequested = true
 		case args[i] == "-h" || args[i] == "--help":
@@ -139,9 +146,9 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// `pawl frobnicate --version` is the usage error the contract promises,
 	// never laundered into a clean version print.
 	switch command {
-	case "init", "agent", "measure", "record", "check", "guard", "trend", "rank", "version", "help":
+	case "init", "agent", "measure", "record", "check", "guard", "trend", "rank", "validate", "version", "help":
 	default:
-		fmt.Fprintf(stderr, "unknown command %q. use: init | agent | measure | record | check | guard <ref> | trend [<id>] | rank | version | help\n", command)
+		fmt.Fprintf(stderr, "unknown command %q. use: init | agent | measure | record | check | guard <ref> | trend [<id>] | rank | validate | version | help\n", command)
 		return 2
 	}
 	if format != "text" && format != "json" {
@@ -181,8 +188,10 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "--accept-worse is only valid on `record`, not %q\n", command)
 		return 2
 	}
-	if quiet && command != "measure" && command != "record" && command != "check" {
-		fmt.Fprintf(stderr, "--quiet is only valid on `measure`, `record` or `check`, not %q\n", command)
+	// -q neither silences nor buffers validate: that command prints no progress,
+	// and its report is its result, so there is nothing to hold back.
+	if quiet && command != "measure" && command != "record" && command != "check" && command != "validate" {
+		fmt.Fprintf(stderr, "--quiet is only valid on `measure`, `record`, `check` or `validate`, not %q\n", command)
 		return 2
 	}
 	if currentPath != "" && command != "record" && command != "check" {
@@ -203,6 +212,14 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if since != "" && command != "check" {
 		fmt.Fprintf(stderr, "--since is only valid on `check`, not %q\n", command)
+		return 2
+	}
+	if baseRef != "" && command != "check" {
+		fmt.Fprintf(stderr, "--base is only valid on `check`, not %q\n", command)
+		return 2
+	}
+	if baseRef != "" && since != "" {
+		fmt.Fprintln(stderr, "--base cannot be combined with --since")
 		return 2
 	}
 	if limitSet && command != "trend" {
@@ -236,6 +253,31 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	// init writes a new config; it must not require (or read) an existing one, and it never searches — scaffolding in a subdirectory must not clobber an upper config.
+	if command == "init" {
+		return runInit(configPath, stdout, stderr)
+	}
+
+	// agent emits a fixed operating loop, identical in every repo — it reads no config, so it still works in a repo whose config is mid-edit or broken, which is exactly when someone reaches for the instructions.
+	if command == "agent" {
+		return runAgent(writeTarget, stdin, stdout, stderr)
+	}
+
+	// --quiet silences pawl's own progress and advisory output. An adapter's
+	// stderr is untouched: the whole point of a quiet run is that the noise goes
+	// away, not the diagnosis of the tool that is about to fail.
+	progress := stderr
+	if quiet {
+		progress = io.Discard
+	}
+
+	// Every command below reads a config. An explicit -c is used verbatim;
+	// without one, resolveConfigPath adopts the nearest pawl.yaml upward.
+	configPath, err := resolveConfigPath(configPath, configExplicit, progress)
+	if err != nil {
+		return reportConfigResolutionError(command, format, err, stdout, stderr)
+	}
+
 	// trend never measures — it reads config only for the snapshot path, so a
 	// temporarily-invalid measurement config (a bad adapter, zero dimensions)
 	// must not block viewing local history.
@@ -252,17 +294,17 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runTrend(cfg, metricID, limit, format, stdout, stderr)
 	}
 
-	// init writes a new config; it must not require (or read) an existing one.
-	if command == "init" {
-		return runInit(configPath, stdout, stderr)
+	// validate reads the config and nothing else — no measurement, no snapshot,
+	// no git — and is the one command where a stray key is fatal rather than an
+	// advisory warning.
+	if command == "validate" {
+		return runValidate(configPath, format, stdout, stderr)
 	}
 
-	// agent emits a fixed operating loop, identical in every repo — it reads no config, so it still works in a repo whose config is mid-edit or broken, which is exactly when someone reaches for the instructions.
-	if command == "agent" {
-		return runAgent(writeTarget, stdin, stdout, stderr)
-	}
-
-	cfg, err := LoadConfig(configPath)
+	// Config warnings go to stderr directly, not to the quietable progress
+	// writer: a misspelled key must never be silenced by -q. --format json is
+	// unaffected because only stdout carries the verdict document.
+	cfg, err := LoadConfig(configPath, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
@@ -281,17 +323,22 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if currentPath != "" {
 		m, err := readMeasurement(currentPath, stdin)
 		if err != nil {
+			if command == "check" && baseRef != "" {
+				scope := reportScope{command: command, baseRef: baseRef}
+				if onlyProvided {
+					_, ids, code := resolveOnlyIDs(cfg, only, command, stderr)
+					if code != 0 {
+						return code
+					}
+					scope.only = ids
+					scope.excluded = excludedDimensionIDs(cfg, ids)
+				}
+				return abortCouldNotMeasure(scope, format, err.Error(), nil, stdout, stderr)
+			}
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
 		supplied = m
-	}
-	// --quiet silences pawl's own progress and advisory output. An adapter's
-	// stderr is untouched: the whole point of a quiet run is that the noise goes
-	// away, not the diagnosis of the tool that is about to fail.
-	progress := stderr
-	if quiet {
-		progress = io.Discard
 	}
 	if command == "measure" {
 		measureCfg := cfg
@@ -326,149 +373,6 @@ func RunCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		measureCfg = configWithOnly(cfg, onlySet)
 	}
 	out, flush := quietStdout(quiet, format, stdout)
-	code := runMeasureCommand(cfg, measureCfg, command, format, since, onlyIDs, dryRun, acceptWorse, supplied, progress, out, stderr, quiet)
+	code := runMeasureCommand(cfg, measureCfg, command, format, since, baseRef, onlyIDs, dryRun, acceptWorse, supplied, progress, out, stderr, quiet)
 	return flush(code)
-}
-
-// quietStdout buffers a quiet run's text output and releases it only when the
-// exit code cannot say what happened on its own. Exit 0 means every dimension
-// held, which the code already reports; exit 1 and exit 2 carry a "which one,
-// and by how much" the caller still needs. A --format json run is never
-// buffered: a caller parsing the verdict must always receive one.
-func quietStdout(quiet bool, format string, stdout io.Writer) (io.Writer, func(int) int) {
-	if !quiet || format != "text" {
-		return stdout, func(code int) int { return code }
-	}
-	buf := &bytes.Buffer{}
-	return buf, func(code int) int {
-		if code != 0 {
-			stdout.Write(buf.Bytes())
-		}
-		return code
-	}
-}
-
-func runMeasureCommand(full, measure *Config, command, format, since string, onlyIDs []string, dryRun, acceptWorse bool, supplied map[string]Metric, progress, stdout, stderr io.Writer, quiet bool) int {
-	excluded := excludedDimensionIDs(full, onlyIDs)
-	runScope := reportScope{command: command, since: since, only: onlyIDs, excluded: excluded}
-	baseline, parsedBaseline, err := ReadSnapshotFile(full.SnapshotPath)
-	if err != nil {
-		return abortCouldNotMeasure(runScope, format, err.Error(), nil, stdout, stderr)
-	}
-	if command != "record" {
-		if baseline == nil {
-			return abortCouldNotMeasure(runScope, format,
-				fmt.Sprintf("no %s yet — run `pawl record` first.", full.SnapshotPath),
-				nil, stdout, stderr)
-		}
-		if shapeErrors := SnapshotShapeErrors(parsedBaseline); len(shapeErrors) > 0 {
-			msg := full.SnapshotPath + " has an invalid shape:\n"
-			for _, e := range shapeErrors {
-				msg += "  • " + e + "\n"
-			}
-			return abortCouldNotMeasure(runScope, format, strings.TrimSuffix(msg, "\n"), nil, stdout, stderr)
-		}
-		ids := make([]string, 0, len(full.Dimensions))
-		for _, d := range full.Dimensions {
-			ids = append(ids, d.ID)
-		}
-		if orphans := OrphanedMetrics(ids, baseline.Metrics); len(orphans) > 0 {
-			return abortCouldNotMeasure(runScope, format,
-				fmt.Sprintf("orphaned metric(s) in %s — deleting a dimension must also drop it from the snapshot (re-run `pawl record`): %s",
-					full.SnapshotPath, strings.Join(orphans, ", ")),
-				nil, stdout, stderr)
-		}
-		if mismatches := definitionMismatches(measure, baseline.Metrics); len(mismatches) > 0 {
-			return abortCouldNotMeasure(runScope, format, definitionMismatchMessage(mismatches), nil, stdout, stderr)
-		}
-	}
-
-	current, artifacts, err := acquireMeasurement(measure, supplied, progress, stderr)
-	if err != nil {
-		return abortCouldNotMeasure(runScope, format, err.Error(), failedMetricIDs(err), stdout, stderr)
-	}
-
-	if command == "record" {
-		return finishRecord(full, format, baseline, current, artifacts, dryRun, acceptWorse, stdout, stderr)
-	}
-
-	// check. The report is the machine-readable and diff-scoped source of
-	// truth; the legacy text path stays the byte-for-byte human default.
-	rep := buildReport(command, measure, baseline, current, artifacts)
-	rep.Only = onlyIDs
-	rep.Excluded = excluded
-	var scope *sinceScope
-	if since != "" {
-		s, err := applySinceScope(full, rep, baseline, current, since)
-		if err != nil {
-			return abortCouldNotMeasure(runScope, format, err.Error(), nil, stdout, stderr)
-		}
-		scope = s
-	}
-	exit := 0
-	if hasLiveRegression(rep) {
-		exit = 1
-	}
-	rep.ExitCode = exit
-
-	if format == "json" {
-		attachWatch(full, rep, scope)
-		if err := renderReportJSON(stdout, rep); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-		return exit
-	}
-	if since != "" {
-		renderSinceText(stdout, rep, scope)
-		hintJSONIfPiped(command, quiet, stdout, stderr)
-		return exit
-	}
-	textExit := renderCheckTextLegacy(measure, command, baseline, current, excluded, stdout)
-	hintJSONIfPiped(command, quiet, stdout, stderr)
-	return textExit
-}
-
-// hintJSONIfPiped nudges toward the machine-readable verdict when `check`'s
-// text output is not going to a human terminal — a script or agent driving
-// pawl almost certainly wants --format json, and `pawl --help` alone has not
-// been enough to get several different models to reach for it across real
-// evaluation runs (see demo/README.md). Even this hint firing has not
-// reliably changed the outcome in single-shot tasks, where the text table
-// alone is legible enough — its payoff is likelier in longer, iterative
-// gate loops, which is still unverified. Scoped to `check`, the command an
-// automated loop actually gates on, and printed to stderr so it never risks
-// perturbing a script parsing stdout.
-func hintJSONIfPiped(command string, quiet bool, stdout, stderr io.Writer) {
-	if command != "check" || quiet || isTerminalWriter(stdout) {
-		return
-	}
-	fmt.Fprintln(stderr, "hint: for machine-readable output, use `pawl check --format json`")
-}
-
-func isTerminalWriter(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	return ok && isTerminalFile(f)
-}
-
-// excludedDimensionIDs lists configured dimension ids `--only` left
-// unmeasured this run — nil when `--only` was not used. Populated even on a
-// could-not-measure (exit 2) verdict via reportScope, so scoping down to fix
-// one broken dimension does not make the others quietly disappear from view.
-func excludedDimensionIDs(full *Config, onlyIDs []string) []string {
-	if len(onlyIDs) == 0 {
-		return nil
-	}
-	onlySet := make(map[string]bool, len(onlyIDs))
-	for _, id := range onlyIDs {
-		onlySet[id] = true
-	}
-	var excluded []string
-	for _, d := range full.Dimensions {
-		if !onlySet[d.ID] {
-			excluded = append(excluded, d.ID)
-		}
-	}
-	sort.Strings(excluded)
-	return excluded
 }

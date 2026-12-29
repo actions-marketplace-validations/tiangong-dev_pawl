@@ -4,21 +4,21 @@ Part of the pawl engine contract. See [spec/README.md](../README.md).
 
 ### `file-length`
 
-Counts files whose line count exceeds `threshold` (default 500). Options: `threshold` (int), `include` (glob list, required, `**` supported), `exclude` (glob list, optional), `min_files` (optional non-negative integer). Globs are matched against paths relative to the config dir. The `.git` directory is never traversed, and a directory matching an exclude glob (or its `/**`-less prefix, e.g. `**/node_modules/**` at the `node_modules` directory) is pruned without descending — excluding a huge tree costs zero traversal. Both built-ins share these traversal semantics.
+Counts files whose line count exceeds `threshold` (default 500). Options: `threshold` (int), `include` (glob list, required, `**` supported), `exclude` (glob list, optional), `min_files` (optional non-negative integer). Globs are matched against paths relative to the config dir. A config's top-level [`exclude`](../commands/config.md#shared-exclude) list is appended to this dimension's own exclude. The `.git` directory is never traversed, and a directory matching an exclude glob (or its `/**`-less prefix, e.g. `**/node_modules/**` at the `node_modules` directory) is pruned without descending — excluding a huge tree costs zero traversal. Both built-ins share these traversal semantics.
 - `min_files` requires at least that many included regular files to be opened after excludes apply. A short scan is a measurement failure, never a recorded zero; successful non-quiet runs print the scanned count and config root to stderr, but neither is stored in a measurement document or snapshot.
 - Line count: empty file = 0 lines; a trailing newline does not add a line (`"a\nb\n"` = 2 lines, `"a\nb"` = 2 lines).
 - Result: `value` = number of files over the threshold, `unit` = `"files > <threshold> lines"`, `breakdown` = `{ "<relative path>": <line count> }` for each offending file.
-- Intended gate: `total` — growing an already-long file must not fail CI; only a new file crossing the limit (which moves the total) should. Pair a second dimension on the same builtin with `gate: per-key-value` to also refuse growth of files already in the breakdown. See RECIPES.md.
+- Intended gate: `total` — growing an already-long file must not fail CI; only a new file crossing the limit (which moves the total) should. Add `per-key-value` to reject growth of existing paths, or `per-key-value-strict` when a renamed/copied path must count as new even if the total stays flat. See RECIPES.md.
 
 ### `file-bytes`
 
 Counts files whose byte size exceeds `threshold` (default 32768). Same options and traversal semantics as `file-length`. A closer proxy for token cost than line count, still a language-agnostic filesystem scan — not a tokenizer.
 - Result: `value` = number of files over the threshold, `unit` = `"files > <threshold> bytes"`, `breakdown` = `{ "<relative path>": <byte count> }` for each offending file.
-- Intended gate: same pairing as `file-length` (`total` plus optional `per-key-value`).
+- Intended gate: same pairing as `file-length` (`total` plus optional `per-key-value` or `per-key-value-strict`).
 
 ### `pattern-count`
 
-Counts regexp matches across files — the generic "suppression / escape-hatch counter" (`//nolint`, `@Suppress`, `!!`, `as!`, …). Options: `pattern` (Go regexp, required), `include` (glob list, required), `exclude` (glob list, optional), `min_files` (optional non-negative integer). Its `min_files` uses the same included-regular-file count and failure semantics as `file-length`.
+Counts regexp matches across files — the generic "suppression / escape-hatch counter" (`//nolint`, `@Suppress`, `!!`, `as!`, …). Options: `pattern` (Go regexp, required), `include` (glob list, required), `exclude` (glob list, optional), `min_files` (optional non-negative integer). Its `min_files` uses the same included-regular-file count and failure semantics as `file-length`. As with `file-length` and `file-bytes`, a config's top-level [`exclude`](../commands/config.md#shared-exclude) list is appended to this dimension's own exclude.
 - Matching is per line; every non-overlapping match counts.
 - Result: `value` = total match count, `unit` = `"matches"`, `breakdown` = `{ "<relative path>:<1-based line>": <matches on that line> }`.
 - The `path:line` breakdown key shape is what makes `per-file-count` gating work.

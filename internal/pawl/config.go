@@ -2,9 +2,11 @@ package pawl
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -57,6 +59,7 @@ type Config struct {
 
 type configFile struct {
 	Snapshot   string            `yaml:"snapshot"`
+	Exclude    []string          `yaml:"exclude"`
 	Analyzers  []analyzerConfig  `yaml:"analyzers"`
 	Dimensions []dimensionConfig `yaml:"dimensions"`
 }
@@ -107,8 +110,9 @@ func LoadConfigLite(path string) (*Config, error) {
 
 // LoadConfig reads and validates a pawl.yaml. Every validation failure is an
 // error — a config that cannot be trusted must abort with exit 2, never
-// half-run.
-func LoadConfig(path string) (*Config, error) {
+// half-run. Keys the schema does not define are the one exception: they were
+// already dropped by the parse, so they are reported on warn, not returned.
+func LoadConfig(path string, warn io.Writer) (*Config, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolving config path %s: %w", path, err)
@@ -124,6 +128,9 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
+	// A stray key is invisible after the parse above, so report it before
+	// validation — the misspelling may be why the rest of the file looks wrong.
+	warnUnknownConfigKeys(data, path, warn)
 	if len(raw.Dimensions) == 0 {
 		return nil, fmt.Errorf("%s declares no dimensions — nothing to measure", path)
 	}
@@ -157,12 +164,8 @@ func LoadConfig(path string) (*Config, error) {
 		seen[dim.ID] = true
 		cfg.Dimensions = append(cfg.Dimensions, dim)
 	}
-	for i := range cfg.Dimensions {
-		definition, err := definitionFingerprint(cfg, cfg.Dimensions[i])
-		if err != nil {
-			return nil, err
-		}
-		cfg.Dimensions[i].Definition = definition
+	if err := bindDimensionDefinitions(cfg, raw.Exclude); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }
@@ -188,9 +191,9 @@ func validateDimension(index int, d dimensionConfig, analyzers map[string]Analyz
 	}
 	gate := GateMode(d.Gate)
 	switch gate {
-	case "", GateTotal, GatePerFileCount, GatePerKeyValue:
+	case "", GateTotal, GatePerFileCount, GatePerKeyValue, GatePerKeyValueStrict:
 	default:
-		return fail("gate must be %q, %q or %q, got %q", GateTotal, GatePerFileCount, GatePerKeyValue, d.Gate)
+		return fail("gate must be %q, %q, %q or %q, got %q", GateTotal, GatePerFileCount, GatePerKeyValue, GatePerKeyValueStrict, d.Gate)
 	}
 	timeout := defaultTimeout
 	if d.Timeout != "" {
@@ -418,33 +421,14 @@ func validateBuiltinOptions(builtin string, options map[string]any) error {
 			}
 		}
 	case builtinCoverage:
-		if file, _ := options["file"].(string); file == "" {
-			return fmt.Errorf("builtin %q requires a file option (the coverage report)", builtin)
-		}
-		format, _ := options["format"].(string)
-		switch format {
-		case "lcov", "cobertura":
-		default:
-			return fmt.Errorf("builtin %q requires a format option of lcov or cobertura, got %q", builtin, format)
-		}
-		metric, _ := options["metric"].(string)
-		switch metric {
-		case "", "lines", "branches", "functions":
-		default:
-			return fmt.Errorf("builtin %q metric must be lines, branches or functions, got %q", builtin, metric)
-		}
-		if metric == "functions" && format == "cobertura" {
-			return fmt.Errorf("builtin %q metric functions is lcov-only (cobertura has no functions rate)", builtin)
-		}
+		return validateCoverageBuiltinOptions(options)
 	case builtinLines:
 		// Only reachable from a dimension: validateAnalyzer handles the lines
 		// kind before it gets here. A dimension has nowhere to put the one run
 		// several dimensions are meant to share, which is the whole point of it.
 		return fmt.Errorf("builtin %q is a named-analyzer kind, not a dimension builtin — declare it under analyzers: and point dimensions at it with source: (a single line-oriented dimension wants command: + extract: regex instead)", builtin)
 	default:
-		return fmt.Errorf("unknown builtin %q (available: %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-			builtin, builtinFileLength, builtinFileBytes, builtinPatternCount, builtinEslint, builtinOxlint,
-			builtinJscpd, builtinSwiftComplexity, builtinJSONValue, builtinSarif, builtinJUnit, builtinCoverage)
+		return fmt.Errorf("unknown builtin %q (available: %s)", builtin, strings.Join(dimensionBuiltins, ", "))
 	}
 	return nil
 }

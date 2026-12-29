@@ -15,8 +15,27 @@ Two decisions come up in almost every dimension, so let's get them out of the wa
 | one scalar (a %, a total, a size) | `total` (default) | there's nothing per-file to attribute |
 | findings that come and go (lint issues, TODOs) | `per-file-count` | fixing file A must not pay for a new offender in file B |
 | a fixed set of named values (per-package coverage) | `per-key-value` | each key is guarded against dropping |
+| path-keyed values where a rename must count as new | `per-key-value-strict` | existing values cannot worsen; new paths fail |
 
 **Which direction?** `lower-is-better` for counts of bad things (issues, duplication, long files); `higher-is-better` for good things that must not drop (coverage, passing tests). Get this backwards and pawl will obediently let your codebase rot. It trusts you on this one.
+
+**Where do excludes go?** Every filesystem-scanning dimension (`file-length`, `file-bytes`, `pattern-count`) appends the config's top-level `exclude` list to its own. Write the globs you would otherwise repeat in each dimension once, at the top:
+
+```yaml
+exclude: ["**/node_modules/**", "**/dist/**", "**/vendor/**"]
+
+dimensions:
+  - id: "file-length"
+    title: "Files over 500 lines"
+    direction: "lower-is-better"
+    builtin: "file-length"
+    options:
+      threshold: 500
+      include: ["**/*"]
+      exclude: ["**/*.snap"]
+```
+
+The dimension's own `exclude` still applies; the two lists are combined. Lifting a repeated glob up here does not change what is measured, so a recorded baseline stays valid.
 
 ---
 
@@ -35,7 +54,7 @@ Two decisions come up in almost every dimension, so let's get them out of the wa
     exclude: ["**/*.snap", "**/*.min.*"]
 ```
 
-One dimension is not enough here. `total` catches a *new* file crossing the limit, but an already-long file can keep growing forever without moving the total. Pair a second dimension on the same builtin with `per-key-value` to stop that growth. `per-key-value` ignores new keys, so the two dimensions are complements, not duplicates.
+An already-long file can keep growing forever without moving the total. Add a `per-key-value` dimension to stop existing paths from growing. That mode ignores new paths; if any new path, copy, or rename must fail even when the total stays flat, use `per-key-value-strict` instead. Strict mode treats paths as identities and does not ask Git to detect renames, so it works the same when rename detection is unavailable.
 
 If this scan must cover real source files, add `min_files` to both paired dimensions. It counts regular files after `include` and `exclude` apply, so a moved source root or an over-broad exclude fails measurement instead of recording zero.
 
@@ -43,7 +62,7 @@ If this scan must cover real source files, add `min_files` to both paired dimens
 - id: "file-length-growth"
   title: "Already-long files must not grow"
   direction: "lower-is-better"
-  gate: "per-key-value"
+  gate: "per-key-value-strict"
   builtin: "file-length"
   options:
     threshold: 500
@@ -123,6 +142,12 @@ Swap `include` / `pattern` for your stack. Run these while you're iterating loca
 ## Linters & analyzers (you supply the tool)
 
 ### ESLint issues
+
+Both dimensions below share one ESLint run through a named analyzer. Write the
+same command on two `command:` dimensions instead and it runs twice — pawl never
+deduplicates anonymous dimensions. See [Share one scan between
+dimensions](./README.md#share-one-scan-between-dimensions) for which sources can
+be shared and how to give an arbitrary tool the same treatment.
 
 ```yaml
 analyzers:
@@ -261,7 +286,7 @@ dimensions:
     regex: '^(?P<path>[^:]+):(?P<line>\d+):\d+:'
 ```
 
-`valid_exit_codes` is the complete set of exit codes that count as a successful run; leave it out and the contract is the default `[0]`. Reach for it instead of appending `|| true`. That shell trick accepts *every* exit code, which means a crashed linter, a typo'd flag, or a missing binary all measure as a clean zero. We've watched exactly that happen; it's why this paragraph exists.
+`valid_exit_codes` is the complete set of exit codes that count as a successful run; leave it out and the contract is the default `[0]` (`[0, 1]` for `extract: exit-code`, see below). Reach for it instead of appending `|| true`. That shell trick accepts *every* exit code, which means a crashed linter, a typo'd flag, or a missing binary all measure as a clean zero. We've watched exactly that happen; it's why this paragraph exists.
 
 ### Any linter, several rules, one run (`lines`)
 
@@ -403,9 +428,27 @@ Pawl is language-agnostic: a dimension's `command` runs via `sh -c` and just has
   direction: "lower-is-better"
   command: "npx madge --circular --json src | jq 'length'"
   extract: number
+
+# A script that answers pass or fail with its exit status.
+- id: "api-compat"
+  title: "Public API compatibility"
+  direction: "lower-is-better"
+  command: "bash scripts/check-api.sh"
+  extract: exit-code
 ```
 
-For the full raw-JSON contract, the four `extract` forms, and the exec adapter environment (`PAWL_ROOT`, cwd, timeout, exit-code honesty), see [SPEC.md § Exec adapter contract](./spec/adapters/exec.md) and [§ Declarative extract layer](./spec/adapters/extract.md).
+If a script already passes or fails through its exit status, don't wrap it.
+Writing `command: bash x.sh check >&2 && printf '0\n'` inverts the gate: the
+script failing makes the *command* fail, so pawl reports "could not measure"
+(exit 2) instead of a regression, and every passing run hard-codes the same `0`.
+`extract: exit-code` reads the status itself — exit 0 measures 0, exit 1
+measures 1, and anything else (a timeout, a signal, a missing binary) stays a
+measurement failure. Its output is ignored, so a human-facing summary is free.
+
+For the full raw-JSON contract, the five `extract` forms, and the exec adapter
+environment (`PAWL_ROOT`, cwd, timeout, exit-code honesty), see
+[SPEC.md § Exec adapter contract](./spec/adapters/exec.md) and
+[§ Declarative extract layer](./spec/adapters/extract.md).
 
 ---
 
